@@ -209,6 +209,85 @@ class TestSFTPHook:
         mock_sftp_client.close.assert_called_once()
         mock_ssh_client.close.assert_called_once()
 
+    @pytest.mark.parametrize("use_managed_conn", [True, False])
+    @patch("airflow.providers.ssh.hooks.ssh.SSHHook.get_conn", autospec=True)
+    def test_get_managed_conn_sets_and_clears_conn(self, mock_get_conn, use_managed_conn):
+        mock_sftp_client = MagicMock(spec=SFTPClient)
+        mock_sftp_client.listdir.return_value = ["b", "a"]
+        mock_ssh_client = MagicMock(spec=SSHClient)
+        mock_ssh_client.open_sftp.return_value = mock_sftp_client
+        mock_get_conn.return_value = mock_ssh_client
+        hook = SFTPHook(use_managed_conn=use_managed_conn)
+
+        with hook.get_managed_conn() as conn:
+            assert hook.conn is conn
+            assert hook.list_directory("/remote") == ["a", "b"]
+            with hook.get_managed_conn():
+                assert hook.conn is conn
+            assert hook.conn is conn
+
+        assert hook.conn is None
+        mock_get_conn.assert_called_once_with(hook)
+        mock_sftp_client.close.assert_called_once_with()
+
+    @patch("airflow.providers.ssh.hooks.ssh.SSHHook.get_conn", autospec=True)
+    def test_failed_managed_call_does_not_leave_closed_client(self, mock_get_conn):
+        closed_client = MagicMock(spec=SFTPClient)
+        closed_client.mkdir.side_effect = OSError("denied")
+        new_client = MagicMock(spec=SFTPClient)
+        mock_ssh_client = MagicMock(spec=SSHClient)
+        mock_ssh_client.open_sftp.side_effect = [closed_client, new_client]
+        mock_get_conn.return_value = mock_ssh_client
+        hook = SFTPHook()
+
+        with pytest.raises(OSError, match="denied"):
+            hook.mkdir("/remote/dir")
+
+        closed_client.close.assert_called_once_with()
+        assert hook.conn is None
+        assert hook.get_conn() is new_client
+
+    @pytest.mark.parametrize("use_managed_conn", [True, False])
+    @patch("airflow.providers.ssh.hooks.ssh.SSHHook.get_conn", autospec=True)
+    def test_get_managed_conn_keeps_explicitly_opened_conn(self, mock_get_conn, use_managed_conn):
+        explicit_client = MagicMock(spec=SFTPClient)
+        managed_client = MagicMock(spec=SFTPClient)
+        managed_client.listdir.return_value = ["ok"]
+        mock_ssh_client = MagicMock(spec=SSHClient)
+        mock_ssh_client.open_sftp.side_effect = [explicit_client, managed_client]
+        mock_get_conn.return_value = mock_ssh_client
+        hook = SFTPHook(use_managed_conn=use_managed_conn)
+        hook.get_conn()
+
+        if use_managed_conn:
+            assert hook.list_directory("/remote") == ["ok"]
+        else:
+            with hook.get_managed_conn() as conn:
+                assert conn is managed_client
+                assert hook.conn is explicit_client
+
+        managed_client.close.assert_called_once_with()
+        explicit_client.close.assert_not_called()
+        assert hook.conn is explicit_client
+
+    @patch("airflow.providers.ssh.hooks.ssh.SSHHook.get_conn", autospec=True)
+    def test_get_managed_conn_cleans_up_when_sftp_close_raises(self, mock_get_conn):
+        mock_sftp_client = MagicMock(spec=SFTPClient)
+        mock_sftp_client.close.side_effect = OSError("close failed")
+        mock_ssh_client = MagicMock(spec=SSHClient)
+        mock_ssh_client.open_sftp.return_value = mock_sftp_client
+        mock_get_conn.return_value = mock_ssh_client
+        hook = SFTPHook()
+
+        with pytest.raises(OSError, match="close failed"):
+            with hook.get_managed_conn():
+                pass
+
+        assert hook.conn is None
+        assert hook._sftp_conn is None
+        assert hook._ssh_conn is None
+        mock_ssh_client.close.assert_called_once_with()
+
     def test_describe_directory(self):
         output = self.hook.describe_directory(self.temp_dir)
         assert TMP_DIR_FOR_TESTS in output

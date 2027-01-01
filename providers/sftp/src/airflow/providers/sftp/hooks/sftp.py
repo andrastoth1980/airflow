@@ -113,9 +113,12 @@ def handle_connection_management(func: Callable) -> Callable:
             return func(self, *args, **kwargs)
 
         with self.get_managed_conn() as conn:
+            previous_conn = self.conn
             self.conn = conn
-            result = func(self, *args, **kwargs)
-            return result
+            try:
+                return func(self, *args, **kwargs)
+            finally:
+                self.conn = previous_conn
 
     return handle_connection_management_wrapper
 
@@ -213,6 +216,9 @@ class SFTPHook(SSHHook):
             ssh_conn: SSHClient = super().get_conn()
             self._ssh_conn = ssh_conn
             self._sftp_conn = ssh_conn.open_sftp()
+            # A client opened explicitly with get_conn() belongs to the caller, so leave it in place.
+            if self.conn is None:
+                self.conn = self._sftp_conn
         self._conn_count += 1
 
         try:
@@ -220,12 +226,20 @@ class SFTPHook(SSHHook):
         finally:
             self._conn_count -= 1
             if self._conn_count == 0 and self._ssh_conn is not None and self._sftp_conn is not None:
-                self._sftp_conn.close()
+                sftp_conn = self._sftp_conn
+                ssh_conn = self._ssh_conn
+                if self.conn is sftp_conn:
+                    self.conn = None
                 self._sftp_conn = None
-                self._ssh_conn.close()
                 self._ssh_conn = None
-                if hasattr(self, "host_proxy"):
-                    del self.host_proxy
+                try:
+                    sftp_conn.close()
+                finally:
+                    try:
+                        ssh_conn.close()
+                    finally:
+                        if hasattr(self, "host_proxy"):
+                            del self.host_proxy
 
     def get_conn_count(self) -> int:
         """Get the number of open connections."""
